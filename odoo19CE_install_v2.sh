@@ -777,11 +777,23 @@ titulo "15. PROBANDO ACME CHALLENGE"
 
 echo "certbot-test" > "$ACME_ROOT/.well-known/acme-challenge/test"
 
+# La recarga de NGINX no es instantánea: si se prueba en el mismo segundo,
+# todavía puede contestar la configuración anterior (404). Por eso se
+# reintenta unos segundos antes de dar error.
 for HOST in $SERVER_NAMES; do
     echo "Probando: http://$HOST/.well-known/acme-challenge/test"
-    if ! curl -fsS "http://$HOST/.well-known/acme-challenge/test"; then
+    OK=0
+    for INTENTO in 1 2 3 4 5 6; do
+        if curl -fsS "http://$HOST/.well-known/acme-challenge/test"; then
+            OK=1
+            break
+        fi
+        echo "Aún no responde (intento $INTENTO de 6), esperando 5 s..."
+        sleep 5
+    done
+    if [ "$OK" -ne 1 ]; then
         rm -f "$ACME_ROOT/.well-known/acme-challenge/test"
-        error "$HOST no responde. Revisa el DNS y que el puerto 80 esté abierto en el proveedor."
+        error "$HOST no sirvió el archivo de prueba. Si curl dio 404, NGINX contesta pero no con este sitio; si no conectó, revisa el DNS y que el puerto 80 esté abierto en el proveedor."
     fi
 done
 
