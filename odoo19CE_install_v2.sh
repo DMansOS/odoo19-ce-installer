@@ -15,8 +15,15 @@
 # Sin preguntas: pasa los datos como variables de entorno, por ejemplo
 #   DOMAIN=cliente.com EMAIL=ventas@cliente.com ODOO_SI=1 bash odoo19CE_install_v2.sh
 # Variables: DOMAIN, USE_WWW, EMAIL, ODOO_PROJECT, ODOO_USER, HTTP_PORT,
-#            GEVENT_PORT, ADMIN_PASSWORD, ODOO_SI, ODOO_SOLO_PREGUNTAS.
+#            GEVENT_PORT, ADMIN_PASSWORD, ODOO_SI, ODOO_SOLO_PREGUNTAS,
+#            ODOO_CERRAR, ODOO_BASE.
 # ODOO_SOLO_PREGUNTAS=1 muestra el resumen y sale sin instalar nada.
+#
+# Segunda pasada (después de crear la base en https://<dominio>):
+#   ODOO_CERRAR=1 ODOO_BASE=<base> bash <(curl -fsSL https://raw.githubusercontent.com/DMansOS/odoo19-ce-installer/main/odoo19CE_install_v2.sh)
+# No instala nada: pone list_db = False y dbfilter = ^<base>$ en el conf,
+# guarda web.base.url (congelada), reinicia Odoo y verifica. Se puede repetir.
+# Con varias instancias en el servidor, indica cuál con ODOO_USER=<usuario>.
 #
 # Si el archivo viene de Windows: sed -i 's/\r$//' odoo19CE_install_v2.sh
 # ============================================================
@@ -302,11 +309,272 @@ preguntar_clave() {
     done
 }
 
+# ============================================================
+# === SEGUNDA PASADA (ODOO_CERRAR=1): funciones ===
+# ============================================================
+
+ETC_DIR="${ODOO_ETC:-/etc}"           # Carpeta de los conf y de nginx/sites-available (solo las pruebas la cambian)
+ODOO_BASE="${ODOO_BASE:-}"            # Base de datos que se cierra en la segunda pasada
+ERRORS=0
+
+check() {
+    # check "<descripción>" <comando...>
+    local desc="$1"; shift
+    if "$@" >/dev/null 2>&1; then
+        echo -e "\e[1;32m[OK]\e[0m $desc"
+    else
+        echo -e "\e[1;31m[ERROR]\e[0m $desc"
+        ERRORS=$((ERRORS + 1))
+    fi
+}
+
+conf_poner() {
+    # Uso: conf_poner <archivo> <clave> <valor>
+    # Deja UNA sola línea activa "clave = valor": reemplaza la primera
+    # coincidencia (activa o comentada con ;), borra las demás y, si no hay
+    # ninguna, agrega la línea al final. Conserva dueño y permisos.
+    local archivo="$1" clave="$2" valor="$3" tmp
+    tmp="$(mktemp)"
+    CLAVE="$clave" VALOR="$valor" awk '
+        BEGIN { k = ENVIRON["CLAVE"]; v = ENVIRON["VALOR"]; hecho = 0 }
+        {
+            t = $0
+            sub(/^[ \t]*;?[ \t]*/, "", t)
+            if (index(t, k) == 1 && substr(t, length(k) + 1) ~ /^[ \t]*=/) {
+                if (!hecho) { print k " = " v; hecho = 1 }
+                next
+            }
+            print $0
+        }
+        END { if (!hecho) print k " = " v }
+    ' "$archivo" > "$tmp"
+    cat "$tmp" > "$archivo"
+    rm -f "$tmp"
+}
+
+conf_leer() {
+    # Uso: conf_leer <archivo> <clave>  -> valor de la línea activa (vacío si no hay)
+    CLAVE="$2" awk '
+        BEGIN { k = ENVIRON["CLAVE"] }
+        {
+            t = $0
+            sub(/^[ \t]*/, "", t)
+            if (substr(t, 1, 1) == ";" || substr(t, 1, 1) == "#") next
+            if (index(t, k) == 1 && substr(t, length(k) + 1) ~ /^[ \t]*=/) {
+                sub(/^[^=]*=[ \t]*/, "", t)
+                sub(/[ \t]+$/, "", t)
+                print t
+                exit
+            }
+        }
+    ' "$1"
+}
+
+valida_instancia() {
+    [ -f "$ETC_DIR/$1.conf" ] || { echo "No existe $ETC_DIR/$1.conf."; return 1; }
+}
+
+buscar_conf() {
+    # Deja ODOO_USER y ODOO_CONF de la instalación existente.
+    local confs=() f nombres=""
+    if [ -n "$ODOO_USER" ]; then
+        valida_instancia "$ODOO_USER" >/dev/null 2>&1 \
+            || error "No encontré $ETC_DIR/$ODOO_USER.conf. Revisa ODOO_USER."
+        ODOO_CONF="$ETC_DIR/$ODOO_USER.conf"
+        return 0
+    fi
+    for f in "$ETC_DIR"/odoo*.conf; do
+        [ -f "$f" ] && confs+=("$f")
+    done
+    case "${#confs[@]}" in
+        0) error "No encontré ninguna instalación de Odoo en $ETC_DIR." ;;
+        1) ODOO_CONF="${confs[0]}"
+           ODOO_USER="$(basename "$ODOO_CONF" .conf)" ;;
+        *) for f in "${confs[@]}"; do nombres+="$(basename "$f" .conf) "; done
+           preguntar ODOO_USER "Hay varias instancias (${nombres% }). ODOO_USER" "" valida_instancia
+           ODOO_CONF="$ETC_DIR/$ODOO_USER.conf" ;;
+    esac
+}
+
+dominio_instalado() {
+    # Uso: dominio_instalado <usuario>  -> imprime el dominio de la instancia
+    local usuario="$1" sitio="$ETC_DIR/nginx/sites-available/$1" d=""
+    if [ -f "$sitio" ]; then
+        d="$(awk '$1 == "server_name" { gsub(/;/, "", $2); print $2; exit }' "$sitio")"
+    fi
+    if [ -z "$d" ]; then
+        d="${DOMAIN:-}"
+        preguntar d "Dominio de $usuario" "" valida_dominio limpia_dominio
+    fi
+    echo "$d"
+}
+
+proyecto_instalado() {
+    # Uso: proyecto_instalado <conf>  -> <proyecto> de addons_path = /opt/<proyecto>/odoo/addons,...
+    conf_leer "$1" addons_path | sed -nE 's#^/opt/([^/]+)/.*#\1#p'
+}
+
+psql_pg() {
+    # psql como postgres, sin avisos de carpeta (se ejecuta desde /tmp).
+    ( cd /tmp && runuser -u postgres -- psql -X -q -At "$@" )
+}
+
+bases_del_usuario() {
+    # Uso: bases_del_usuario <usuario>  -> una base por línea
+    psql_pg -c "select datname from pg_database d join pg_roles r on r.oid = d.datdba where r.rolname = '$1' order by 1"
+}
+
+valida_base() {
+    local b
+    for b in "${BASES[@]}"; do
+        [ "$b" = "$1" ] && return 0
+    done
+    echo "La base «$1» no existe o no es del usuario de Odoo. Bases encontradas: ${BASES[*]}"
+    return 1
+}
+
+lista_de_bases_cerrada() {
+    local r
+    r="$(curl -s --max-time 30 -X POST -H 'Content-Type: application/json' \
+        -d '{"jsonrpc":"2.0","method":"call","params":{}}' "https://$DOMAIN/web/database/list")"
+    [[ "$r" == *AccessDenied* || "$r" == *"Access Denied"* ]]
+}
+
+login_responde() {
+    [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "https://$DOMAIN/web/login")" = "200" ]
+}
+
+freeze_guardado() {
+    [ "$(psql_pg -d "$ODOO_BASE" -c "select value from ir_config_parameter where key = 'web.base.url.freeze'")" = "True" ]
+}
+
+cerrar_base() {
+    # Segunda pasada: cierra la base de una instalación ya hecha. Devuelve 0 si todo [OK].
+    local db_user proyecto respuesta tmpconf respaldo="" puerto esperado
+    BASES=()
+
+    buscar_conf
+    DOMAIN="$(dominio_instalado "$ODOO_USER")" || exit 1
+    db_user="$(conf_leer "$ODOO_CONF" db_user)"
+    [ -n "$db_user" ] && [ "$db_user" != "False" ] || db_user="$ODOO_USER"
+    puerto="$(conf_leer "$ODOO_CONF" http_port)"
+    puerto="${puerto:-8069}"
+    proyecto="$(proyecto_instalado "$ODOO_CONF")"
+
+    mapfile -t BASES < <(bases_del_usuario "$db_user")
+    if [ "${#BASES[@]}" -eq 0 ] || [ -z "${BASES[0]}" ]; then
+        error "No hay ninguna base de datos de $db_user: primero crea la base en https://$DOMAIN y vuelve a correr esto."
+    fi
+    if [ "${#BASES[@]}" -gt 1 ] && [ -z "$ODOO_BASE" ]; then
+        echo "Bases encontradas: ${BASES[*]}" >&2
+        preguntar ODOO_BASE "Base que se cierra" "" valida_base
+    else
+        preguntar ODOO_BASE "Base que se cierra" "${BASES[0]}" valida_base
+    fi
+
+    psql_pg -d "$ODOO_BASE" -c "select 1 from ir_config_parameter limit 1" >/dev/null 2>&1 \
+        || error "La base $ODOO_BASE no está terminada de crear (no tiene ir_config_parameter). Termina de crearla en https://$DOMAIN."
+
+    titulo "     CERRAR LA BASE"
+    echo "Instancia          : $ODOO_USER"
+    echo "Configuración      : $ODOO_CONF"
+    echo "Dominio            : $DOMAIN"
+    echo "Base               : $ODOO_BASE"
+    echo "Se va a            : poner list_db = False y dbfilter = ^$ODOO_BASE\$ en el conf,"
+    echo "                     guardar web.base.url = https://$DOMAIN (congelada),"
+    echo "                     reiniciar $ODOO_USER y verificar."
+    echo
+
+    if [ "${ODOO_SI:-}" != "1" ]; then
+        respuesta=""
+        printf '¿Cerrar la base %s? (s/N): ' "$ODOO_BASE" >&2
+        leer_linea respuesta || error "No hay terminal para confirmar. Para cerrar sin preguntas usa ODOO_SI=1."
+        case "${respuesta,,}" in
+            s|si|sí) ;;
+            *)
+                echo "Cierre cancelado. No se tocó nada."
+                return 0
+                ;;
+        esac
+    fi
+
+    # Conf: se edita una copia; solo si cambia algo se respalda y se reemplaza.
+    tmpconf="$(mktemp)"
+    cat "$ODOO_CONF" > "$tmpconf"
+    conf_poner "$tmpconf" list_db "False"
+    conf_poner "$tmpconf" dbfilter "^$ODOO_BASE\$"
+    if cmp -s "$tmpconf" "$ODOO_CONF"; then
+        echo "El conf ya estaba cerrado: sin cambios."
+    else
+        respaldo="$ODOO_CONF.bak_$(date '+%Y-%m-%d_%H%M')"
+        cp -p "$ODOO_CONF" "$respaldo"
+        cat "$tmpconf" > "$ODOO_CONF"
+        echo "Respaldo del conf: $respaldo"
+    fi
+    rm -f "$tmpconf"
+
+    # Parámetros del sistema (se insertan o se actualizan).
+    psql_pg -d "$ODOO_BASE" -c "
+        insert into ir_config_parameter (key, value, create_date, write_date) values
+            ('web.base.url', 'https://$DOMAIN', now() at time zone 'utc', now() at time zone 'utc'),
+            ('web.base.url.freeze', 'True', now() at time zone 'utc', now() at time zone 'utc')
+        on conflict (key) do update
+            set value = excluded.value, write_date = now() at time zone 'utc'" >/dev/null \
+        || error "No pude guardar web.base.url en la base $ODOO_BASE."
+
+    systemctl restart "$ODOO_USER"
+    esperado="no"
+    for _ in $(seq 1 60); do
+        if ss -lnt | grep -q "127.0.0.1:$puerto "; then esperado="si"; break; fi
+        sleep 1
+    done
+
+    titulo "VERIFICACIÓN"
+    ERRORS=0
+    if [ "$esperado" = "si" ]; then
+        check "Odoo escucha en 127.0.0.1:$puerto" true
+        sleep 3
+        check "Lista de bases cerrada (Access Denied)" lista_de_bases_cerrada
+        check "Login responde (200)"                  login_responde
+        check "web.base.url.freeze = True"            freeze_guardado
+    else
+        check "Odoo escucha en 127.0.0.1:$puerto (esperé 60 s)" false
+    fi
+    echo
+
+    if [ "$ERRORS" -ne 0 ]; then
+        titulo "EL CIERRE TERMINÓ CON $ERRORS ERROR(ES)"
+        if [ -n "$respaldo" ]; then
+            echo "Para volver al conf anterior:"
+            echo "  cp $respaldo $ODOO_CONF && systemctl restart $ODOO_USER"
+        fi
+        echo "Revisa: journalctl -u $ODOO_USER -n 100"
+        return 1
+    fi
+
+    if [ -n "$proyecto" ] && [ -f "/root/${proyecto}_credenciales.txt" ] \
+        && ! grep -q "^Base cerrada: $ODOO_BASE (" "/root/${proyecto}_credenciales.txt"; then
+        echo "Base cerrada: $ODOO_BASE ($(date '+%Y-%m-%d')) — list_db False, dbfilter ^$ODOO_BASE\$, web.base.url congelada" \
+            >> "/root/${proyecto}_credenciales.txt"
+    fi
+    titulo "BASE CERRADA CORRECTAMENTE"
+    return 0
+}
+
 abrir_entrada
 
 # Las pruebas cargan solo las funciones de arriba.
 if [ "${ODOO_SOLO_FUNCIONES:-}" = "1" ]; then
     return 0
+fi
+
+# Segunda pasada: solo cierra la base; no instala ni pregunta nada de la instalación.
+if [ "${ODOO_CERRAR:-}" = "1" ]; then
+    if [ "$EUID" -ne 0 ]; then
+        error "Este script debe ejecutarse como root. Ejemplo: sudo bash $(basename "$0")"
+    fi
+    cerrar_base
+    exit $?
 fi
 
 # ============================================================
@@ -680,11 +948,11 @@ limit_time_cpu = $LIMIT_TIME_CPU
 limit_time_real = $LIMIT_TIME_REAL
 max_cron_threads = $MAX_CRON_THREADS
 
-; Si usa más de una base de datos, descomente y especifique el filtro.
+; Filtro de bases: la segunda pasada (ODOO_CERRAR=1) lo deja en ^<base>$.
 ; dbfilter = ^nombre_base$
 
 ; Producción: oculta el administrador de bases (/web/database/manager).
-; Descomentar DESPUÉS de crear la base de datos.
+; Lo activa la segunda pasada (ODOO_CERRAR=1) después de crear la base.
 ; list_db = False
 EOF
 
@@ -1007,17 +1275,6 @@ titulo "VERIFICACIÓN FINAL"
 
 ERRORS=0
 
-check() {
-    # check "<descripción>" <comando...>
-    local desc="$1"; shift
-    if "$@" >/dev/null 2>&1; then
-        echo -e "\e[1;32m[OK]\e[0m $desc"
-    else
-        echo -e "\e[1;31m[ERROR]\e[0m $desc"
-        ERRORS=$((ERRORS + 1))
-    fi
-}
-
 sleep 3
 
 check "Odoo está activo"                      systemctl is-active --quiet "$ODOO_USER"
@@ -1053,9 +1310,12 @@ if [ "$PASSWORD_GENERADA" = "sí" ]; then
 fi
 echo "SIGUIENTES PASOS:"
 echo "  1. Entrar a https://$DOMAIN y crear la base de datos con la contraseña maestra."
-echo "  2. En $ODOO_CONF descomentar 'list_db = False' y reiniciar: systemctl restart $ODOO_USER"
-echo "  3. En Odoo (modo desarrollador) > Ajustes > Técnico > Parámetros del sistema:"
-echo "     verificar web.base.url = https://$DOMAIN y crear web.base.url.freeze = True"
+echo
+echo -e "\e[1;33mFALTA CERRAR: después de crear la base, corre:\e[0m"
+CERRAR_USUARIO=""
+if [ "$ODOO_USER" != "odoo19" ]; then CERRAR_USUARIO="ODOO_USER=$ODOO_USER "; fi
+echo "  ${CERRAR_USUARIO}ODOO_CERRAR=1 ODOO_BASE=<nombre_de_la_base> bash <(curl -fsSL https://raw.githubusercontent.com/DMansOS/odoo19-ce-installer/main/odoo19CE_install_v2.sh)"
+echo "  (pone list_db = False, dbfilter y web.base.url congelada, reinicia y verifica)"
 
 # ============================================================
 # === FIN ===
